@@ -1,5 +1,5 @@
 # ============================================================
-# VOLATILITY SYNTHETIC EA V12 (INSTITUTIONAL)
+# VOLATILITY SYNTHETIC EA V12.1 (INSTITUTIONAL + HEARTBEAT)
 # MetaTrader 5 - Deriv Synthetic Indices
 #
 # CONTEXTE : D1 / H4 / H1
@@ -27,6 +27,14 @@
 # [P2] Seuil minimum de deplacement pour modifier le SL
 # [P2] Cup & Handle : overlap corrige
 # [P2] Score normalise (0-10)
+#
+# ------------------------------------------------------------
+# NOUVEAU V12.1
+# ------------------------------------------------------------
+# [V12.1] Heartbeat diagnostic : rapport periodique de l'etat
+#         de chaque symbole (tendances, patterns, SMC, RSI, spread)
+#         via log_heartbeat() toutes les HEARTBEAT_SECONDS
+# [V12.1] SignalState accepte dry_run pour ne pas polluer l'etat
 #
 # TESTER EXCLUSIVEMENT EN DEMO AVANT TOUT USAGE REEL.
 # ============================================================
@@ -122,8 +130,11 @@ EXECUTION = CONFIG["execution"]
 MANAGEMENT = CONFIG["management"]
 TELEGRAM = CONFIG["telegram"]
 
+# [V12.1] Intervalle du heartbeat diagnostic
+HEARTBEAT_SECONDS = float(LOG_CONFIG.get("heartbeat_seconds", 300))
+
 MAGIC = int(EXECUTION.get("magic", 752501))
-POLL_SECONDS = float(EXECUTION.get("poll_seconds", 2.0))  # v12: defaut 2s
+POLL_SECONDS = float(EXECUTION.get("poll_seconds", 2.0))
 
 BARS = max(250, int(STRATEGY.get("bars", 500)))
 ATR_PERIOD = int(STRATEGY.get("atr_period", 14))
@@ -137,7 +148,6 @@ RISK_PER_TRADE = float(RISK_CONFIG.get("risk_per_trade_percent", 1.0))
 MAX_POSITIONS = int(RISK_CONFIG.get("max_total_positions", 2))
 MAX_TOTAL_RISK = float(RISK_CONFIG.get("max_total_open_risk_percent", 2.0))
 
-# --- Parametres institutionnels v12 (tous optionnels, 0 = desactive) ---
 DAILY_LOSS_LIMIT_PCT = float(RISK_CONFIG.get("daily_loss_limit_percent", 0.0))
 WEEKLY_LOSS_LIMIT_PCT = float(RISK_CONFIG.get("weekly_loss_limit_percent", 0.0))
 INTRADAY_DD_KILL_PCT = float(RISK_CONFIG.get("intraday_drawdown_kill_percent", 0.0))
@@ -154,17 +164,14 @@ ORDER_RETRY_DELAY_S = float(EXECUTION.get("order_retry_delay_seconds", 0.4))
 PATTERN_CONFIG = STRATEGY.get("patterns", {}) or {}
 SMC_CONFIG = STRATEGY.get("smc", {}) or {}
 
-# Anti-signaux collants
 SMC_MAX_PIVOT_AGE_BARS = int(SMC_CONFIG.get("max_pivot_age_bars", 20))
 SMC_CHOCH_COOLDOWN_BARS = int(SMC_CONFIG.get("choch_cooldown_bars", 8))
 SMC_SWEEP_COOLDOWN_BARS = int(SMC_CONFIG.get("sweep_cooldown_bars", 4))
 
-# SL structurel
 SL_STRUCTURAL_LOOKBACK = int(STRATEGY.get("sl_structural_lookback", 20))
 SL_MIN_ATR_MULT = float(STRATEGY.get("sl_atr_multiplier", 2.0))
 SL_MAX_ATR_MULT = float(STRATEGY.get("max_sl_atr", 4.0))
 
-# Deplacement minimal du SL pour eviter spam
 MIN_SL_MOVE_POINTS = int(MANAGEMENT.get("min_sl_move_points", 20))
 
 TIMEFRAMES = {
@@ -175,7 +182,6 @@ TIMEFRAMES = {
     "M5": mt5.TIMEFRAME_M5
 }
 
-# TTL du cache des rates (secondes)
 RATE_CACHE_TTL = {
     mt5.TIMEFRAME_M5: 3,
     mt5.TIMEFRAME_M15: 15,
@@ -342,7 +348,7 @@ def get_rates(symbol, timeframe, count=BARS):
     if len(rates) < max(EMA_SLOW + 10, ATR_PERIOD + 10):
         return None
 
-    processed = rates[:-1]  # retire la bougie en cours de formation
+    processed = rates[:-1]
     _rate_cache[key] = (now, processed)
     return processed
 
@@ -654,15 +660,15 @@ def detect_chart_patterns(data, atr):
                 if contraction and last_close < lows[-2] - buffer:
                     patterns.append(("BEAR_PENNANT", "SELL", float(lows[-2])))
 
-    # --- CUP AND HANDLE (overlap corrige : handle 52:60, rim 40:48) ---
+    # --- CUP AND HANDLE ---
     if len(closes) >= 60:
         segment_highs = highs[-60:]
         segment_lows = lows[-60:]
 
         left_rim = float(np.max(segment_highs[:15]))
-        right_rim = float(np.max(segment_highs[40:48]))    # v12 : ne chevauche plus
+        right_rim = float(np.max(segment_highs[40:48]))
         cup_low = float(np.min(segment_lows[15:40]))
-        handle_low = float(np.min(segment_lows[52:]))       # v12
+        handle_low = float(np.min(segment_lows[52:]))
 
         rim_tolerance = atr * float(PATTERN_CONFIG.get("cup_rim_tolerance_atr", 0.8))
         cup_depth = min(left_rim, right_rim) - cup_low
@@ -685,13 +691,21 @@ class SignalState:
     """Etat persistant pour eviter de re-emettre le meme signal
     a chaque bougie M15 (BOS/CHoCH/Sweeps collants)."""
 
-    def __init__(self, path):
+    # [V12.1] dry_run=True : instance ephemere sans lecture/ecriture disque
+    def __init__(self, path, dry_run=False):
         self.path = path
+        self.dry_run = dry_run
+        if dry_run:
+            self.state = {"symbols": {}}
+            return
         self.state = load_json(path, {"symbols": {}})
         if not isinstance(self.state.get("symbols"), dict):
             self.state = {"symbols": {}}
 
     def save(self):
+        # [V12.1] En dry_run, aucune sauvegarde disque
+        if self.dry_run:
+            return
         save_json(self.path, self.state)
 
     def _sym(self, symbol):
@@ -704,7 +718,6 @@ class SignalState:
             }
         return self.state["symbols"][symbol]
 
-    # --- Broken pivots ---
     def is_level_broken(self, symbol, side, level, atr):
         sym = self._sym(symbol)
         key = "broken_highs" if side == "high" else "broken_lows"
@@ -721,7 +734,6 @@ class SignalState:
         if len(sym[key]) > 40:
             sym[key] = sym[key][-40:]
 
-    # --- CHoCH cooldown ---
     def choch_allowed(self, symbol, direction, current_bar_time):
         sym = self._sym(symbol)
         last = int(sym["last_choch_bar"].get(direction, 0))
@@ -733,7 +745,6 @@ class SignalState:
         sym = self._sym(symbol)
         sym["last_choch_bar"][direction] = int(bar_time)
 
-    # --- Sweep cooldown ---
     def sweep_allowed(self, symbol, direction, current_bar_time):
         sym = self._sym(symbol)
         last = int(sym["last_sweep_bar"].get(direction, 0))
@@ -776,13 +787,11 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
     recent_low_pivots = [p for p in pivot_lows if pivot_recent(p)]
 
     if not recent_high_pivots or not recent_low_pivots:
-        # pas assez de structure recente pour SMC fiable
         return events
 
     last_high = recent_high_pivots[-1][1]
     last_low = recent_low_pivots[-1][1]
 
-    # Biais structurel (sur pivots recents)
     if len(recent_high_pivots) >= 2 and len(recent_low_pivots) >= 2:
         hh = recent_high_pivots[-1][1] > recent_high_pivots[-2][1]
         hl = recent_low_pivots[-1][1] > recent_low_pivots[-2][1]
@@ -798,7 +807,7 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
     else:
         previous_bias = "NEUTRAL"
 
-    # --- BOS / CHoCH avec filtrage anti-collant ---
+    # --- BOS / CHoCH ---
     if last_close > last_high + buffer:
         if not signal_state.is_level_broken(symbol, "high", last_high, atr):
             events.append(("BOS_BULLISH", "BUY", last_high))
@@ -817,7 +826,6 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
                 events.append(("CHOCH_BEARISH", "SELL", last_low))
                 signal_state.mark_choch(symbol, "SELL", bar_time)
 
-    # --- Equal highs / lows ---
     if len(pivot_highs) >= 2 and near_level(
             pivot_highs[-1][1], pivot_highs[-2][1], tolerance):
         level = (pivot_highs[-1][1] + pivot_highs[-2][1]) / 2
@@ -828,7 +836,6 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
         level = (pivot_lows[-1][1] + pivot_lows[-2][1]) / 2
         events.append(("EQUAL_LOWS", "BUY", level))
 
-    # --- Liquidity sweeps (avec cooldown) ---
     if (highs[-1] > last_high + buffer
             and last_close < last_high
             and signal_state.sweep_allowed(symbol, "SELL", bar_time)):
@@ -841,14 +848,12 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
         events.append(("LIQUIDITY_SWEEP_LOW", "BUY", last_low))
         signal_state.mark_sweep(symbol, "BUY", bar_time)
 
-    # --- FVG (barre courante) ---
     if len(closes) >= 3:
         if lows[-1] > highs[-3]:
             events.append(("FVG_BULLISH", "BUY", (lows[-1] + highs[-3]) / 2))
         if highs[-1] < lows[-3]:
             events.append(("FVG_BEARISH", "SELL", (highs[-1] + lows[-3]) / 2))
 
-    # --- Order blocks ---
     lookback = int(SMC_CONFIG.get("order_block_lookback", 12))
 
     if last_close > last_high + buffer:
@@ -865,7 +870,6 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
                 events.append(("ORDER_BLOCK_BEARISH", "SELL", float(highs[i])))
                 break
 
-    # --- Premium / Discount ---
     range_size = min(50, len(closes))
     dealing_high = float(np.max(highs[-range_size:]))
     dealing_low = float(np.min(lows[-range_size:]))
@@ -941,8 +945,6 @@ class TradeSetup:
 # ============================================================
 
 def compute_structural_sl_distance(m15_data, direction, atr, entry):
-    """Distance de SL basee sur le swing 20 barres, clampee a
-    [SL_MIN_ATR_MULT * atr, SL_MAX_ATR_MULT * atr]."""
 
     highs = get_array(m15_data, "high")
     lows = get_array(m15_data, "low")
@@ -1029,7 +1031,6 @@ def build_signal(symbol, signal_state):
 
     entry = float(tick.ask if trend == "BUY" else tick.bid)
 
-    # --- SL structurel v12 ---
     sl_distance = compute_structural_sl_distance(m15, trend, atr, entry)
 
     if trend == "BUY":
@@ -1039,9 +1040,8 @@ def build_signal(symbol, signal_state):
         stop_loss = entry + sl_distance
         take_profit = entry - sl_distance * REWARD_RISK
 
-    # --- Score de confluence (normalise 0-10) ---
-    raw_score = 1.5  # alignement D1/H4/H1
-    raw_score += 1.0  # confirmation M5
+    raw_score = 1.5
+    raw_score += 1.0
     raw_score += min(2.0, 0.8 * len(active_patterns))
     raw_score += min(2.0, 0.8 * len(active_smc))
 
@@ -1059,7 +1059,7 @@ def build_signal(symbol, signal_state):
         return None
 
     names = ([p[0] for p in active_patterns]
-             + [e[0] for e in active_smc])
+             + [e[0] for e in aligned_smc])
     reason = " + ".join(names[:8])
 
     return TradeSetup(
@@ -1079,7 +1079,6 @@ def build_signal(symbol, signal_state):
 # ============================================================
 
 class TradeJournal:
-    """Journal CSV : sert d'audit et de base d'optimisation."""
 
     FIELDS = [
         "timestamp", "event", "symbol", "direction",
@@ -1134,7 +1133,6 @@ class TradeJournal:
 # ============================================================
 
 class RiskController:
-    """Limites journalieres / hebdo / kill-switch / cooldown."""
 
     def __init__(self, path, magic):
         self.path = path
@@ -1231,14 +1229,12 @@ class RiskController:
         return streak
 
     def check_block(self, account):
-        """Retourne (is_blocked, reason)."""
         if float(self.state.get("blocked_until", 0.0)) > time.time():
             return True, f"Cooldown: {self.state.get('block_reason', '')}"
 
         balance = float(account.balance)
         equity = float(account.equity)
 
-        # --- Daily loss ---
         if DAILY_LOSS_LIMIT_PCT > 0 and balance > 0:
             daily_pnl, _ = self._get_daily_weekly_pnl()
             if daily_pnl < 0:
@@ -1249,7 +1245,6 @@ class RiskController:
                         f">= {DAILY_LOSS_LIMIT_PCT:.2f}%"
                     )
 
-        # --- Weekly loss ---
         if WEEKLY_LOSS_LIMIT_PCT > 0 and balance > 0:
             _, weekly_pnl = self._get_daily_weekly_pnl()
             if weekly_pnl < 0:
@@ -1260,7 +1255,6 @@ class RiskController:
                         f">= {WEEKLY_LOSS_LIMIT_PCT:.2f}%"
                     )
 
-        # --- Intraday drawdown kill-switch ---
         if INTRADAY_DD_KILL_PCT > 0:
             peak = self._update_peak_equity(equity)
             if peak > 0:
@@ -1271,7 +1265,6 @@ class RiskController:
                         f">= {INTRADAY_DD_KILL_PCT:.2f}%"
                     )
 
-        # --- Consecutive losses ---
         if MAX_CONSEC_LOSSES > 0:
             streak = self._recalc_consecutive_losses()
             if streak >= MAX_CONSEC_LOSSES:
@@ -1288,7 +1281,6 @@ class RiskController:
         return False, "OK"
 
     def get_effective_risk_percent(self, base_risk, atr, price):
-        """Vol-targeting : ajuste le risque selon ATR/prix courant."""
         if not VOL_TARGETING_CFG.get("enabled", False):
             return base_risk
         if atr <= 0 or price <= 0:
@@ -1447,7 +1439,6 @@ def order_check_ok(check):
 
 
 def _send_order_with_retries(request_builder):
-    """Builder(filling) -> dict. Renvoie (success, result_or_None)."""
 
     last_result = None
 
@@ -1462,7 +1453,7 @@ def _send_order_with_retries(request_builder):
                     getattr(check, "retcode", None),
                     getattr(check, "comment", "")
                 )
-                break  # essaie un autre filling
+                break
 
             result = mt5.order_send(request)
             if result is None:
@@ -1484,7 +1475,7 @@ def _send_order_with_retries(request_builder):
 
             if result.retcode == mt5.TRADE_RETCODE_INVALID_FILL:
                 last_result = result
-                break  # essaie un autre filling
+                break
 
             last_result = result
             logger.warning(
@@ -1510,14 +1501,12 @@ def execute_trade(setup, risk_manager, journal):
         logger.info("%s : entree refusee : %s", setup.symbol, reason)
         return False
 
-    # --- Re-check spread a l'execution ---
     if not spread_is_valid(setup.symbol):
         return False
 
     is_buy = setup.direction == "BUY"
     order_type = mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL
 
-    # --- Ancrage sur le prix reel (v12) ---
     price = float(tick.ask if is_buy else tick.bid)
     sl_distance = abs(setup.entry - setup.stop_loss)
     if sl_distance <= 0:
@@ -1534,7 +1523,6 @@ def execute_trade(setup, risk_manager, journal):
     sl = round(raw_sl, info.digits)
     tp = round(raw_tp, info.digits)
 
-    # --- Recalcul du volume avec les vrais entry/sl ---
     volume_setup = TradeSetup(
         symbol=setup.symbol, direction=setup.direction,
         entry=price, stop_loss=sl, take_profit=tp,
@@ -1545,14 +1533,12 @@ def execute_trade(setup, risk_manager, journal):
         logger.warning("%s : volume invalide apres ancrage", setup.symbol)
         return False
 
-    # --- Verif distance SL/TP vs broker ---
     minimum_distance = float(info.trade_stops_level) * float(info.point)
     if (abs(price - sl) < minimum_distance
             or abs(price - tp) < minimum_distance):
         logger.warning("%s : SL ou TP trop proche du prix", setup.symbol)
         return False
 
-    # --- Calcul du risque reel pour le journal ---
     order_risk = mt5.order_calc_profit(
         order_type, setup.symbol, volume, price, sl
     )
@@ -1653,7 +1639,6 @@ class PositionManager:
         new_sl = round(float(new_sl), info.digits)
         is_buy = position.type == mt5.POSITION_TYPE_BUY
 
-        # Seuil minimum de deplacement pour eviter spam telegram
         min_move = float(info.point) * MIN_SL_MOVE_POINTS
         if abs(new_sl - float(position.sl)) < min_move:
             return False
@@ -1789,7 +1774,6 @@ class PositionManager:
         )
         current_r = profit_distance / initial_risk
 
-        # --- Partial close ---
         partial_trigger = float(
             MANAGEMENT.get("partial_close_at_r", 1.0)
         )
@@ -1805,7 +1789,6 @@ class PositionManager:
             if not refreshed:
                 return
 
-        # --- Break even ---
         if MANAGEMENT.get("breakeven_enabled", True):
             trigger = float(MANAGEMENT.get("breakeven_at_r", 1.0))
             offset = float(MANAGEMENT.get("breakeven_offset_r", 0.05))
@@ -1817,7 +1800,6 @@ class PositionManager:
                     new_sl = position.price_open - initial_risk * offset
                 self.modify_sl(position, new_sl)
 
-        # --- Trailing ATR ---
         if MANAGEMENT.get("trailing_enabled", True):
             trailing_start = float(
                 MANAGEMENT.get("trailing_start_r", 1.5)
@@ -1909,7 +1891,6 @@ class DealMonitor:
             logger.info(message.replace("\n", " | "))
             telegram_send(message, "close")
             self.journal.log_close(deal)
-            # Invalide le cache de risque pour recalcul immediat
             self.rc.state["history_cache"] = {"ts": 0.0,
                                               "daily_pnl": 0.0,
                                               "weekly_pnl": 0.0}
@@ -1942,6 +1923,110 @@ def spread_is_valid(symbol):
 
 
 # ============================================================
+# [V12.1] HEARTBEAT DIAGNOSTIC
+# ============================================================
+
+def log_heartbeat(active_symbols):
+    """Rapport periodique : montre ce que l'EA voit pour chaque symbole.
+
+    Permet de comprendre POURQUOI aucun signal ne sort :
+    - Tendances D1/H4/H1 (alignement)
+    - ATR, RSI
+    - Nombre de patterns et d'evenements SMC detectes
+    - Ceux qui sont alignes avec le trend
+    - Spread courant
+    """
+
+    account = mt5.account_info()
+    if account is None:
+        logger.warning("HEARTBEAT | account_info=None (MT5 perdu ?)")
+        return
+
+    positions = mt5.positions_get() or []
+    mt5_positions = [p for p in positions if p.magic == MAGIC]
+
+    logger.info("=" * 60)
+    logger.info(
+        "HEARTBEAT | equity=%.2f balance=%.2f | positions_total=%d (EA=%d)",
+        account.equity, account.balance,
+        len(positions), len(mt5_positions)
+    )
+
+    for symbol in active_symbols:
+        try:
+            # --- Tendance multi-TF ---
+            trends = {}
+            for tf_name in ("D1", "H4", "H1"):
+                data = get_rates(symbol, TIMEFRAMES[tf_name])
+                trends[tf_name] = (
+                    get_trend(data) if data is not None else "NO_DATA"
+                )
+
+            m15 = get_rates(symbol, mt5.TIMEFRAME_M15)
+            if m15 is None:
+                logger.info("  %s | M15 NO_DATA", symbol)
+                continue
+
+            atr = calculate_atr(m15)
+            rsi = calculate_rsi(get_array(m15, "close"))
+
+            patterns = detect_chart_patterns(m15, atr) if atr else []
+
+            # SMC avec etat isole (dry_run) : ne pollue pas l'etat reel
+            temp_state = SignalState(None, dry_run=True)
+            bar_time = int(m15[-1]["time"])
+            smc = (
+                detect_smc(symbol, m15, atr, temp_state, bar_time)
+                if atr else []
+            )
+
+            # --- Prix et spread courants ---
+            tick = mt5.symbol_info_tick(symbol)
+            spread = (tick.ask - tick.bid) if tick else 0.0
+            price = (tick.bid if tick else 0.0)
+
+            # --- Trend agrege ---
+            trend = get_multi_timeframe_trend(symbol)
+
+            # --- Alignement ---
+            aligned_p, aligned_s = [], []
+            if trend in ("BUY", "SELL"):
+                aligned_p = [p for p in patterns if p[1] == trend]
+                aligned_s = [s for s in smc if s[1] == trend]
+
+            logger.info(
+                "  %s | price=%.2f spread=%.2f",
+                symbol, price, spread
+            )
+            logger.info(
+                "    D1=%s H4=%s H1=%s | trend=%s",
+                trends["D1"], trends["H4"], trends["H1"],
+                trend if trend else "NO_DATA"
+            )
+            logger.info(
+                "    ATR=%.2f RSI=%.1f | patterns=%d smc=%d",
+                atr if atr else 0.0, rsi if rsi else 0.0,
+                len(patterns), len(smc)
+            )
+
+            if trend in ("BUY", "SELL"):
+                logger.info(
+                    "    alignes -> patterns=%s smc=%s",
+                    [p[0] for p in aligned_p][:4] if aligned_p else "[]",
+                    [s[0] for s in aligned_s][:4] if aligned_s else "[]"
+                )
+            else:
+                logger.info(
+                    "    alignes -> AUCUN (trend non aligne ou NO_DATA)"
+                )
+
+        except Exception:
+            logger.exception("HEARTBEAT error %s", symbol)
+
+    logger.info("=" * 60)
+
+
+# ============================================================
 # TRAITEMENT D'UN SYMBOLE
 # ============================================================
 
@@ -1969,7 +2054,6 @@ def process_symbol(symbol, risk_manager, signal_state, journal):
     if last_signal_bars.get(symbol) == bar_time:
         return
 
-    # Cooldown apres echec d'execution sur la meme bougie
     if last_attempt_bar.get(symbol) == bar_time:
         if time.monotonic() - last_attempt_time.get(symbol, 0) < 30:
             return
@@ -2054,7 +2138,7 @@ def run_ea():
     deal_monitor = DealMonitor(MAGIC, journal, risk_controller)
 
     logger.info("=" * 60)
-    logger.info("VOLATILITY SYNTHETIC EA V12 DEMARRE")
+    logger.info("VOLATILITY SYNTHETIC EA V12.1 DEMARRE")
     logger.info("Contexte : D1 / H4 / H1")
     logger.info("Figures chartistes + SMC : M15")
     logger.info("Confirmation : M5")
@@ -2069,11 +2153,13 @@ def run_ea():
     logger.info("Max consec losses : %s", MAX_CONSEC_LOSSES)
     logger.info("Vol targeting : %s",
                 VOL_TARGETING_CFG.get("enabled", False))
+    # [V12.1] Affiche l'intervalle heartbeat au demarrage
+    logger.info("Heartbeat : %.0fs", HEARTBEAT_SECONDS)
     logger.info("=" * 60)
 
     telegram_send(
         (
-            "VOLATILITY SYNTHETIC EA V12 DEMARRE\n"
+            "VOLATILITY SYNTHETIC EA V12.1 DEMARRE\n"
             f"Symboles : {', '.join(active_symbols)}\n"
             f"Risque/trade : {RISK_PER_TRADE}%\n"
             f"Risque global : {MAX_TOTAL_RISK}%"
@@ -2083,6 +2169,8 @@ def run_ea():
 
     last_daily_summary = datetime.now().date()
     last_history_poll = 0.0
+    # [V12.1] Timestamp du dernier heartbeat
+    last_heartbeat = 0.0
     history_interval = float(
         TELEGRAM.get("poll_history_seconds", 10)
     )
@@ -2119,6 +2207,12 @@ def run_ea():
                             "Erreur analyse symbole %s", symbol
                         )
 
+                # [V12.1] Heartbeat diagnostic periodique
+                if (time.monotonic() - last_heartbeat
+                        >= HEARTBEAT_SECONDS):
+                    log_heartbeat(active_symbols)
+                    last_heartbeat = time.monotonic()
+
                 current_date = datetime.now().date()
                 if current_date != last_daily_summary:
                     send_daily_summary()
@@ -2137,8 +2231,8 @@ def run_ea():
         logger.info("Arret demande par l'utilisateur.")
 
     finally:
-        logger.info("Arret de l'EA V12.")
-        telegram_send("VOLATILITY SYNTHETIC EA V12 ARRETE", "lifecycle")
+        logger.info("Arret de l'EA V12.1.")
+        telegram_send("VOLATILITY SYNTHETIC EA V12.1 ARRETE", "lifecycle")
         mt5.shutdown()
 
 
@@ -2152,7 +2246,7 @@ if __name__ == "__main__":
     except Exception as error:
         logger.critical("Demarrage impossible : %s", error)
         logger.critical(traceback.format_exc())
-        telegram_send(f"ERREUR DEMARRAGE EA V12 : {error}", "errors")
+        telegram_send(f"ERREUR DEMARRAGE EA V12.1 : {error}", "errors")
         try:
             mt5.shutdown()
         except Exception:
