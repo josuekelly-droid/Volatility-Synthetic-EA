@@ -2009,11 +2009,56 @@ def log_heartbeat(active_symbols):
                 len(patterns), len(smc)
             )
 
+            # [V12.2] Statut M5 + calcul du score potentiel
+            m5_status = "N/A"
+            potential_score = 0.0
             if trend in ("BUY", "SELL"):
+                m5 = get_rates(symbol, mt5.TIMEFRAME_M5)
+                if m5 is not None:
+                    m5_confirmed = detect_candle_confirmation(m5, trend)
+                    m5_status = "OUI" if m5_confirmed else "NON"
+
+                    # Calcul du score potentiel (même formule que build_signal)
+                    pattern_triggers = {
+                        "HEAD_AND_SHOULDERS", "INVERSE_HEAD_AND_SHOULDERS",
+                        "DOUBLE_TOP", "DOUBLE_BOTTOM",
+                        "ASCENDING_TRIANGLE", "DESCENDING_TRIANGLE",
+                        "SYMMETRICAL_TRIANGLE",
+                        "BULL_FLAG", "BEAR_FLAG", "BULL_PENNANT", "BEAR_PENNANT",
+                        "RISING_WEDGE", "FALLING_WEDGE", "CUP_AND_HANDLE"
+                    }
+                    smc_triggers = {
+                        "BOS_BULLISH", "BOS_BEARISH",
+                        "CHOCH_BULLISH", "CHOCH_BEARISH",
+                        "LIQUIDITY_SWEEP_HIGH", "LIQUIDITY_SWEEP_LOW"
+                    }
+                    active_p = [p for p in aligned_p if p[0] in pattern_triggers]
+                    active_s = [s for s in aligned_s if s[0] in smc_triggers]
+
+                    if active_p or active_s:
+                        raw = 1.5
+                        raw += 1.0 if m5_confirmed else 0.0
+                        raw += min(2.0, 0.8 * len(active_p))
+                        raw += min(2.0, 0.8 * len(active_s))
+                        if any(e[0].startswith("BOS") or e[0].startswith("CHOCH")
+                               for e in aligned_s):
+                            raw += 0.4
+                        if any("FVG" in e[0] or "ORDER_BLOCK" in e[0]
+                               for e in aligned_s):
+                            raw += 0.3
+                        if any("PREMIUM" in e[0] or "DISCOUNT" in e[0]
+                               for e in aligned_s):
+                            raw += 0.2
+                        potential_score = round(raw, 2)
+
                 logger.info(
                     "    alignes -> patterns=%s smc=%s",
                     [p[0] for p in aligned_p][:4] if aligned_p else "[]",
                     [s[0] for s in aligned_s][:4] if aligned_s else "[]"
+                )
+                logger.info(
+                    "    M5_confirmed=%s | score_potentiel=%.2f (seuil %.2f)",
+                    m5_status, potential_score, MINIMUM_SCORE
                 )
             else:
                 logger.info(
