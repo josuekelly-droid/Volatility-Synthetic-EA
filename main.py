@@ -1,5 +1,5 @@
 # ============================================================
-# VOLATILITY SYNTHETIC EA V12.1 (INSTITUTIONAL + HEARTBEAT)
+# VOLATILITY SYNTHETIC EA V12.2 (INSTITUTIONAL + HEARTBEAT)
 # MetaTrader 5 - Deriv Synthetic Indices
 #
 # CONTEXTE : D1 / H4 / H1
@@ -35,6 +35,28 @@
 #         de chaque symbole (tendances, patterns, SMC, RSI, spread)
 #         via log_heartbeat() toutes les HEARTBEAT_SECONDS
 # [V12.1] SignalState accepte dry_run pour ne pas polluer l'etat
+#
+# ------------------------------------------------------------
+# NOUVEAU V12.2 - FIX BUG ANTI-COLLANT
+# ------------------------------------------------------------
+# [V12.2] BUG CORRIGE : les evenements SMC (BOS/CHoCH/Sweep) etaient
+#         marques "casses" DES LA DETECTION, ce qui bloquait tout trade
+#         si la confirmation M5 n'etait pas encore validee au meme
+#         passage. Le signal etait "brule" a jamais sans jamais trader.
+#
+#         Nouveau flux :
+#         - Detection -> aucun marquage
+#         - Trade execute avec succes -> marquage (via process_symbol)
+#         - Trade echoue -> rien marque -> retry possible
+#
+#         Modifs :
+#         - detect_smc() : retire les mark_level_broken / mark_choch /
+#                          mark_sweep de la phase detection
+#         - TradeSetup   : ajoute champ smc_events pour transporter
+#                          les evenements jusqu'a process_symbol
+#         - build_signal : transmet active_smc dans le TradeSetup
+#         - process_symbol : marque les evenements APRES un trade
+#                            reussi uniquement
 #
 # TESTER EXCLUSIVEMENT EN DEMO AVANT TOUT USAGE REEL.
 # ============================================================
@@ -758,7 +780,10 @@ class SignalState:
 
 
 # ============================================================
-# SMART MONEY CONCEPTS (avec SignalState)
+# SMART MONEY CONCEPTS
+# [V12.2] : plus AUCUN marquage dans la phase de detection.
+#           Les marquages sont faits dans process_symbol() APRES
+#           un trade execute avec succes.
 # ============================================================
 
 def detect_smc(symbol, data, atr, signal_state, bar_time):
@@ -807,24 +832,20 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
     else:
         previous_bias = "NEUTRAL"
 
-    # --- BOS / CHoCH ---
+    # --- [V12.2] BOS / CHoCH : DETECTION UNIQUEMENT, PAS DE MARQUAGE ---
     if last_close > last_high + buffer:
         if not signal_state.is_level_broken(symbol, "high", last_high, atr):
             events.append(("BOS_BULLISH", "BUY", last_high))
-            signal_state.mark_level_broken(symbol, "high", last_high)
             if (previous_bias == "SELL"
                     and signal_state.choch_allowed(symbol, "BUY", bar_time)):
                 events.append(("CHOCH_BULLISH", "BUY", last_high))
-                signal_state.mark_choch(symbol, "BUY", bar_time)
 
     if last_close < last_low - buffer:
         if not signal_state.is_level_broken(symbol, "low", last_low, atr):
             events.append(("BOS_BEARISH", "SELL", last_low))
-            signal_state.mark_level_broken(symbol, "low", last_low)
             if (previous_bias == "BUY"
                     and signal_state.choch_allowed(symbol, "SELL", bar_time)):
                 events.append(("CHOCH_BEARISH", "SELL", last_low))
-                signal_state.mark_choch(symbol, "SELL", bar_time)
 
     if len(pivot_highs) >= 2 and near_level(
             pivot_highs[-1][1], pivot_highs[-2][1], tolerance):
@@ -836,17 +857,16 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
         level = (pivot_lows[-1][1] + pivot_lows[-2][1]) / 2
         events.append(("EQUAL_LOWS", "BUY", level))
 
+    # --- [V12.2] Liquidity sweeps : DETECTION UNIQUEMENT ---
     if (highs[-1] > last_high + buffer
             and last_close < last_high
             and signal_state.sweep_allowed(symbol, "SELL", bar_time)):
         events.append(("LIQUIDITY_SWEEP_HIGH", "SELL", last_high))
-        signal_state.mark_sweep(symbol, "SELL", bar_time)
 
     if (lows[-1] < last_low - buffer
             and last_close > last_low
             and signal_state.sweep_allowed(symbol, "BUY", bar_time)):
         events.append(("LIQUIDITY_SWEEP_LOW", "BUY", last_low))
-        signal_state.mark_sweep(symbol, "BUY", bar_time)
 
     if len(closes) >= 3:
         if lows[-1] > highs[-3]:
@@ -938,6 +958,9 @@ class TradeSetup:
     atr: float
     score: float
     reason: str
+    # [V12.2] Transporte les evenements SMC jusqu'a process_symbol
+    #         pour les marquer uniquement apres succes
+    smc_events: list = None
 
 
 # ============================================================
@@ -1059,7 +1082,7 @@ def build_signal(symbol, signal_state):
         return None
 
     names = ([p[0] for p in active_patterns]
-             + [e[0] for e in aligned_smc])
+             + [e[0] for e in active_smc])
     reason = " + ".join(names[:8])
 
     return TradeSetup(
@@ -1071,6 +1094,8 @@ def build_signal(symbol, signal_state):
         atr=atr,
         score=score,
         reason=reason,
+        # [V12.2] Transmet les evenements SMC pour marquage post-trade
+        smc_events=active_smc,
     )
 
 
@@ -1927,15 +1952,7 @@ def spread_is_valid(symbol):
 # ============================================================
 
 def log_heartbeat(active_symbols):
-    """Rapport periodique : montre ce que l'EA voit pour chaque symbole.
-
-    Permet de comprendre POURQUOI aucun signal ne sort :
-    - Tendances D1/H4/H1 (alignement)
-    - ATR, RSI
-    - Nombre de patterns et d'evenements SMC detectes
-    - Ceux qui sont alignes avec le trend
-    - Spread courant
-    """
+    """Rapport periodique : montre ce que l'EA voit pour chaque symbole."""
 
     account = mt5.account_info()
     if account is None:
@@ -1954,7 +1971,6 @@ def log_heartbeat(active_symbols):
 
     for symbol in active_symbols:
         try:
-            # --- Tendance multi-TF ---
             trends = {}
             for tf_name in ("D1", "H4", "H1"):
                 data = get_rates(symbol, TIMEFRAMES[tf_name])
@@ -1972,7 +1988,6 @@ def log_heartbeat(active_symbols):
 
             patterns = detect_chart_patterns(m15, atr) if atr else []
 
-            # SMC avec etat isole (dry_run) : ne pollue pas l'etat reel
             temp_state = SignalState(None, dry_run=True)
             bar_time = int(m15[-1]["time"])
             smc = (
@@ -1980,15 +1995,12 @@ def log_heartbeat(active_symbols):
                 if atr else []
             )
 
-            # --- Prix et spread courants ---
             tick = mt5.symbol_info_tick(symbol)
             spread = (tick.ask - tick.bid) if tick else 0.0
             price = (tick.bid if tick else 0.0)
 
-            # --- Trend agrege ---
             trend = get_multi_timeframe_trend(symbol)
 
-            # --- Alignement ---
             aligned_p, aligned_s = [], []
             if trend in ("BUY", "SELL"):
                 aligned_p = [p for p in patterns if p[1] == trend]
@@ -2009,7 +2021,7 @@ def log_heartbeat(active_symbols):
                 len(patterns), len(smc)
             )
 
-            # [V12.2] Statut M5 + calcul du score potentiel
+            # [V12.2] Statut M5 + score potentiel
             m5_status = "N/A"
             potential_score = 0.0
             if trend in ("BUY", "SELL"):
@@ -2018,7 +2030,6 @@ def log_heartbeat(active_symbols):
                     m5_confirmed = detect_candle_confirmation(m5, trend)
                     m5_status = "OUI" if m5_confirmed else "NON"
 
-                    # Calcul du score potentiel (même formule que build_signal)
                     pattern_triggers = {
                         "HEAD_AND_SHOULDERS", "INVERSE_HEAD_AND_SHOULDERS",
                         "DOUBLE_TOP", "DOUBLE_BOTTOM",
@@ -2119,6 +2130,26 @@ def process_symbol(symbol, risk_manager, signal_state, journal):
     if success:
         last_signal_bars[symbol] = bar_time
 
+        # [V12.2] Consomme les evenements SMC UNIQUEMENT apres succes
+        # pour eviter de re-emettre le meme signal sur la meme structure.
+        if setup.smc_events:
+            for ev in setup.smc_events:
+                ev_type = ev[0]
+                ev_dir = ev[1]
+                ev_level = ev[2]
+
+                if "BOS" in ev_type:
+                    side = "high" if ev_dir == "BUY" else "low"
+                    signal_state.mark_level_broken(symbol, side, ev_level)
+
+                if "CHOCH" in ev_type:
+                    signal_state.mark_choch(symbol, ev_dir, bar_time)
+
+                if "SWEEP" in ev_type:
+                    signal_state.mark_sweep(symbol, ev_dir, bar_time)
+
+            signal_state.save()
+
 
 # ============================================================
 # RESUME JOURNALIER
@@ -2183,7 +2214,7 @@ def run_ea():
     deal_monitor = DealMonitor(MAGIC, journal, risk_controller)
 
     logger.info("=" * 60)
-    logger.info("VOLATILITY SYNTHETIC EA V12.1 DEMARRE")
+    logger.info("VOLATILITY SYNTHETIC EA V12.2 DEMARRE")
     logger.info("Contexte : D1 / H4 / H1")
     logger.info("Figures chartistes + SMC : M15")
     logger.info("Confirmation : M5")
@@ -2198,13 +2229,13 @@ def run_ea():
     logger.info("Max consec losses : %s", MAX_CONSEC_LOSSES)
     logger.info("Vol targeting : %s",
                 VOL_TARGETING_CFG.get("enabled", False))
-    # [V12.1] Affiche l'intervalle heartbeat au demarrage
     logger.info("Heartbeat : %.0fs", HEARTBEAT_SECONDS)
+    logger.info("Anti-collant : APRES TRADE (V12.2)")
     logger.info("=" * 60)
 
     telegram_send(
         (
-            "VOLATILITY SYNTHETIC EA V12.1 DEMARRE\n"
+            "VOLATILITY SYNTHETIC EA V12.2 DEMARRE\n"
             f"Symboles : {', '.join(active_symbols)}\n"
             f"Risque/trade : {RISK_PER_TRADE}%\n"
             f"Risque global : {MAX_TOTAL_RISK}%"
@@ -2214,7 +2245,6 @@ def run_ea():
 
     last_daily_summary = datetime.now().date()
     last_history_poll = 0.0
-    # [V12.1] Timestamp du dernier heartbeat
     last_heartbeat = 0.0
     history_interval = float(
         TELEGRAM.get("poll_history_seconds", 10)
@@ -2252,7 +2282,6 @@ def run_ea():
                             "Erreur analyse symbole %s", symbol
                         )
 
-                # [V12.1] Heartbeat diagnostic periodique
                 if (time.monotonic() - last_heartbeat
                         >= HEARTBEAT_SECONDS):
                     log_heartbeat(active_symbols)
@@ -2276,8 +2305,8 @@ def run_ea():
         logger.info("Arret demande par l'utilisateur.")
 
     finally:
-        logger.info("Arret de l'EA V12.1.")
-        telegram_send("VOLATILITY SYNTHETIC EA V12.1 ARRETE", "lifecycle")
+        logger.info("Arret de l'EA V12.2.")
+        telegram_send("VOLATILITY SYNTHETIC EA V12.2 ARRETE", "lifecycle")
         mt5.shutdown()
 
 
@@ -2291,7 +2320,7 @@ if __name__ == "__main__":
     except Exception as error:
         logger.critical("Demarrage impossible : %s", error)
         logger.critical(traceback.format_exc())
-        telegram_send(f"ERREUR DEMARRAGE EA V12.1 : {error}", "errors")
+        telegram_send(f"ERREUR DEMARRAGE EA V12.2 : {error}", "errors")
         try:
             mt5.shutdown()
         except Exception:
