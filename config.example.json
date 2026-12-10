@@ -1,0 +1,18 @@
+﻿{
+  "mt5": {
+    "login": 0,
+    "password": "",
+    "server": "",
+    "terminal_path": ""
+  },
+  "symbols": [],
+  "strategy": {},
+  "risk": {},
+  "execution": {},
+  "management": {},
+  "logging": {},
+  "telegram": {
+    "bot_token": "",
+    "chat_id": ""
+  }
+}

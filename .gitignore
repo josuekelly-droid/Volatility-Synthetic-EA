@@ -1,0 +1,30 @@
+@'
+# Environnement Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Configuration et secrets
+config.json
+config.local.json
+.env
+.env.*
+secrets.json
+credentials.json
+
+# États de trading
+ea_state*.json
+state.json
+
+# Logs et fichiers temporaires
+logs/
+*.log
+*.tmp
+
+# Éditeurs et système
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+'@ | Set-Content -Encoding UTF8 .gitignore
