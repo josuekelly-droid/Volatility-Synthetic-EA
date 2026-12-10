@@ -1,5 +1,5 @@
 # ============================================================
-# VOLATILITY SYNTHETIC EA V12.2 (INSTITUTIONAL + HEARTBEAT)
+# VOLATILITY SYNTHETIC EA V12.3 (INSTITUTIONAL + HEARTBEAT)
 # MetaTrader 5 - Deriv Synthetic Indices
 #
 # CONTEXTE : D1 / H4 / H1
@@ -11,7 +11,6 @@
 # ------------------------------------------------------------
 # [P0] Ancrage SL/TP/Volume sur le prix reel d'execution
 # [P0] Anti-signaux "collants" : BOS / CHoCH / Sweeps filtres
-#      par un etat persistant (SignalState)
 # [P0] last_signal_bars n'est plus marque avant succes
 # [P0] Re-check du spread + retry sur requote/invalid_fill
 # [P0] position.ticket corrige (identifier n'existe pas)
@@ -31,32 +30,33 @@
 # ------------------------------------------------------------
 # NOUVEAU V12.1
 # ------------------------------------------------------------
-# [V12.1] Heartbeat diagnostic : rapport periodique de l'etat
-#         de chaque symbole (tendances, patterns, SMC, RSI, spread)
-#         via log_heartbeat() toutes les HEARTBEAT_SECONDS
-# [V12.1] SignalState accepte dry_run pour ne pas polluer l'etat
+# [V12.1] Heartbeat diagnostic : rapport periodique
+# [V12.1] SignalState accepte dry_run
 #
 # ------------------------------------------------------------
 # NOUVEAU V12.2 - FIX BUG ANTI-COLLANT
 # ------------------------------------------------------------
 # [V12.2] BUG CORRIGE : les evenements SMC (BOS/CHoCH/Sweep) etaient
 #         marques "casses" DES LA DETECTION, ce qui bloquait tout trade
-#         si la confirmation M5 n'etait pas encore validee au meme
-#         passage. Le signal etait "brule" a jamais sans jamais trader.
+#         si la confirmation M5 n'etait pas encore validee.
+#         -> Detection : aucun marquage
+#         -> Trade execute : marquage (via process_symbol)
+#         -> Trade echoue : rien marque -> retry possible
 #
-#         Nouveau flux :
-#         - Detection -> aucun marquage
-#         - Trade execute avec succes -> marquage (via process_symbol)
-#         - Trade echoue -> rien marque -> retry possible
+# ------------------------------------------------------------
+# NOUVEAU V12.3 - FIX EXECUTION MT5 / DERIV
+# ------------------------------------------------------------
+# [V12.3] Filling mode : interroge symbol_info.filling_mode (bitmask)
+#         pour n'utiliser QUE les modes supportes par le broker.
+#         Avant : 3 modes tentes a l'aveugle -> 10030 sur chacun.
+#         Apres : uniquement les modes autorises (typiquement FOK seul
+#         sur Deriv synthetics).
 #
-#         Modifs :
-#         - detect_smc() : retire les mark_level_broken / mark_choch /
-#                          mark_sweep de la phase detection
-#         - TradeSetup   : ajoute champ smc_events pour transporter
-#                          les evenements jusqu'a process_symbol
-#         - build_signal : transmet active_smc dans le TradeSetup
-#         - process_symbol : marque les evenements APRES un trade
-#                            reussi uniquement
+# [V12.3] Check AutoTrading :
+#         - Au demarrage : avertit si trade_allowed=False
+#         - Avant chaque signal : skip proprement + log UNE FOIS
+#         - Detection retcode 10027 (AutoTrading disabled) avec
+#           alerte explicite pour arreter le spam de logs
 #
 # TESTER EXCLUSIVEMENT EN DEMO AVANT TOUT USAGE REEL.
 # ============================================================
@@ -152,7 +152,6 @@ EXECUTION = CONFIG["execution"]
 MANAGEMENT = CONFIG["management"]
 TELEGRAM = CONFIG["telegram"]
 
-# [V12.1] Intervalle du heartbeat diagnostic
 HEARTBEAT_SECONDS = float(LOG_CONFIG.get("heartbeat_seconds", 300))
 
 MAGIC = int(EXECUTION.get("magic", 752501))
@@ -211,6 +210,9 @@ RATE_CACHE_TTL = {
     mt5.TIMEFRAME_H4: 120,
     mt5.TIMEFRAME_D1: 300,
 }
+
+# [V12.3] Anti-spam : memorise si on a deja averti pour AutoTrading
+_autotrading_warned = False
 
 
 # ============================================================
@@ -324,6 +326,33 @@ def connect_mt5():
     if not is_demo and not EXECUTION.get("allow_live_trading", False):
         mt5.shutdown()
         raise RuntimeError("Compte non identifie DEMO. Trading bloque.")
+
+    # [V12.3] Verifie que le trading algo est autorise dans MT5
+    terminal = mt5.terminal_info()
+    if terminal is not None and not terminal.trade_allowed:
+        logger.warning(
+            "=" * 60
+        )
+        logger.warning(
+            "ATTENTION : AutoTrading est DESACTIVE dans MetaTrader 5 !"
+        )
+        logger.warning(
+            "Aucun ordre ne pourra etre envoye tant que ce n'est pas active."
+        )
+        logger.warning(
+            "-> Clique sur le bouton 'AutoTrading' (barre d'outils MT5)"
+        )
+        logger.warning(
+            "-> Menu Outils > Options > Expert Advisors :"
+        )
+        logger.warning(
+            "   cocher 'Autoriser le trading automatique'"
+        )
+        logger.warning(
+            "=" * 60
+        )
+    elif terminal is not None and terminal.trade_allowed:
+        logger.info("AutoTrading MT5 : ACTIVE")
 
     return account
 
@@ -710,10 +739,7 @@ def detect_chart_patterns(data, atr):
 # ============================================================
 
 class SignalState:
-    """Etat persistant pour eviter de re-emettre le meme signal
-    a chaque bougie M15 (BOS/CHoCH/Sweeps collants)."""
 
-    # [V12.1] dry_run=True : instance ephemere sans lecture/ecriture disque
     def __init__(self, path, dry_run=False):
         self.path = path
         self.dry_run = dry_run
@@ -725,7 +751,6 @@ class SignalState:
             self.state = {"symbols": {}}
 
     def save(self):
-        # [V12.1] En dry_run, aucune sauvegarde disque
         if self.dry_run:
             return
         save_json(self.path, self.state)
@@ -782,8 +807,7 @@ class SignalState:
 # ============================================================
 # SMART MONEY CONCEPTS
 # [V12.2] : plus AUCUN marquage dans la phase de detection.
-#           Les marquages sont faits dans process_symbol() APRES
-#           un trade execute avec succes.
+# [V12.3] : inchange.
 # ============================================================
 
 def detect_smc(symbol, data, atr, signal_state, bar_time):
@@ -832,7 +856,6 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
     else:
         previous_bias = "NEUTRAL"
 
-    # --- [V12.2] BOS / CHoCH : DETECTION UNIQUEMENT, PAS DE MARQUAGE ---
     if last_close > last_high + buffer:
         if not signal_state.is_level_broken(symbol, "high", last_high, atr):
             events.append(("BOS_BULLISH", "BUY", last_high))
@@ -857,7 +880,6 @@ def detect_smc(symbol, data, atr, signal_state, bar_time):
         level = (pivot_lows[-1][1] + pivot_lows[-2][1]) / 2
         events.append(("EQUAL_LOWS", "BUY", level))
 
-    # --- [V12.2] Liquidity sweeps : DETECTION UNIQUEMENT ---
     if (highs[-1] > last_high + buffer
             and last_close < last_high
             and signal_state.sweep_allowed(symbol, "SELL", bar_time)):
@@ -958,8 +980,6 @@ class TradeSetup:
     atr: float
     score: float
     reason: str
-    # [V12.2] Transporte les evenements SMC jusqu'a process_symbol
-    #         pour les marquer uniquement apres succes
     smc_events: list = None
 
 
@@ -1094,7 +1114,6 @@ def build_signal(symbol, signal_state):
         atr=atr,
         score=score,
         reason=reason,
-        # [V12.2] Transmet les evenements SMC pour marquage post-trade
         smc_events=active_smc,
     )
 
@@ -1449,32 +1468,68 @@ class RiskManager:
 
 # ============================================================
 # EXECUTION DES ORDRES
+# [V12.3] : filling_candidates(symbol) interroge le broker
 # ============================================================
 
-def filling_candidates():
-    return [
-        mt5.ORDER_FILLING_IOC,
-        mt5.ORDER_FILLING_FOK,
-        mt5.ORDER_FILLING_RETURN,
-    ]
+def filling_candidates(symbol):
+    """[V12.3] Retourne les modes de filling supportes par le symbole.
+
+    MT5 expose un bitmask dans symbol_info.filling_mode :
+    - SYMBOL_FILLING_FOK    = 1
+    - SYMBOL_FILLING_IOC    = 2
+    - SYMBOL_FILLING_RETURN = 4
+
+    Sur Deriv synthetics, c'est souvent FOK seul qui est supporte.
+    Tenter un mode non supporte retourne retcode=10030 et fait perdre
+    un tour de boucle.
+    """
+    info = mt5.symbol_info(symbol)
+    candidates = []
+
+    if info is not None:
+        fm = int(info.filling_mode)
+        if fm & 1:
+            candidates.append(mt5.ORDER_FILLING_FOK)
+        if fm & 2:
+            candidates.append(mt5.ORDER_FILLING_IOC)
+        if fm & 4:
+            candidates.append(mt5.ORDER_FILLING_RETURN)
+
+    if not candidates:
+        # Fallback : si le broker ne renvoie pas le bitmask, on tente FOK
+        # puis IOC (les plus courants en market execution).
+        logger.warning(
+            "%s : filling_mode non lisible, fallback FOK/IOC", symbol
+        )
+        candidates = [mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC]
+
+    return candidates
 
 
 def order_check_ok(check):
     return check is not None and getattr(check, "retcode", None) == 0
 
 
-def _send_order_with_retries(request_builder):
+def _send_order_with_retries(symbol, request_builder):
+    """[V12.3] : prend le symbole en parametre pour interroger le
+    filling_mode du broker."""
 
     last_result = None
+    fillings = filling_candidates(symbol)
 
-    for filling in filling_candidates():
+    logger.debug(
+        "%s : filling modes candidats = %s", symbol, fillings
+    )
+
+    for filling in fillings:
         for attempt in range(ORDER_RETRY_MAX):
             request = request_builder(filling)
 
             check = mt5.order_check(request)
             if not order_check_ok(check):
                 logger.warning(
-                    "Order check refuse | retcode=%s comment=%s",
+                    "Order check refuse | filling=%s retcode=%s comment=%s",
+                    filling,
                     getattr(check, "retcode", None),
                     getattr(check, "comment", "")
                 )
@@ -1499,6 +1554,32 @@ def _send_order_with_retries(request_builder):
                 continue
 
             if result.retcode == mt5.TRADE_RETCODE_INVALID_FILL:
+                last_result = result
+                break
+
+            # [V12.3] Retcode 10027 = AutoTrading desactive cote client
+            if result.retcode == mt5.TRADE_RETCODE_CLIENT_DISABLES_AT:
+                logger.error(
+                    "=" * 60
+                )
+                logger.error(
+                    "AutoTrading est DESACTIVE dans MetaTrader 5 !"
+                )
+                logger.error(
+                    "Aucun ordre ne sera envoye tant que ce n'est pas active."
+                )
+                logger.error(
+                    "-> Clique sur 'AutoTrading' dans la barre MT5"
+                )
+                logger.error(
+                    "-> Outils > Options > Expert Advisors : cocher"
+                )
+                logger.error(
+                    "   'Autoriser le trading automatique'"
+                )
+                logger.error(
+                    "=" * 60
+                )
                 last_result = result
                 break
 
@@ -1585,7 +1666,7 @@ def execute_trade(setup, risk_manager, journal):
             "type_filling": filling,
         }
 
-    success, result = _send_order_with_retries(_build)
+    success, result = _send_order_with_retries(setup.symbol, _build)
 
     if success and result is not None:
         logger.info(
@@ -1758,7 +1839,9 @@ class PositionManager:
                 "type_filling": filling,
             }
 
-        success, result = _send_order_with_retries(_build)
+        success, result = _send_order_with_retries(
+            position.symbol, _build
+        )
 
         if success:
             logger.info(
@@ -1948,11 +2031,10 @@ def spread_is_valid(symbol):
 
 
 # ============================================================
-# [V12.1] HEARTBEAT DIAGNOSTIC
+# HEARTBEAT DIAGNOSTIC
 # ============================================================
 
 def log_heartbeat(active_symbols):
-    """Rapport periodique : montre ce que l'EA voit pour chaque symbole."""
 
     account = mt5.account_info()
     if account is None:
@@ -1962,11 +2044,18 @@ def log_heartbeat(active_symbols):
     positions = mt5.positions_get() or []
     mt5_positions = [p for p in positions if p.magic == MAGIC]
 
+    # [V12.3] Statut AutoTrading dans le heartbeat
+    terminal = mt5.terminal_info()
+    auto_status = (
+        "ON" if terminal is not None and terminal.trade_allowed
+        else "OFF"
+    )
+
     logger.info("=" * 60)
     logger.info(
-        "HEARTBEAT | equity=%.2f balance=%.2f | positions_total=%d (EA=%d)",
+        "HEARTBEAT | equity=%.2f balance=%.2f | positions_total=%d (EA=%d) | AutoTrading=%s",
         account.equity, account.balance,
-        len(positions), len(mt5_positions)
+        len(positions), len(mt5_positions), auto_status
     )
 
     for symbol in active_symbols:
@@ -2021,7 +2110,6 @@ def log_heartbeat(active_symbols):
                 len(patterns), len(smc)
             )
 
-            # [V12.2] Statut M5 + score potentiel
             m5_status = "N/A"
             potential_score = 0.0
             if trend in ("BUY", "SELL"):
@@ -2100,6 +2188,25 @@ def get_current_m15_bar_time(symbol):
 
 def process_symbol(symbol, risk_manager, signal_state, journal):
 
+    global _autotrading_warned
+
+    # [V12.3] Skip rapide si AutoTrading off (log une seule fois)
+    terminal = mt5.terminal_info()
+    if terminal is None or not terminal.trade_allowed:
+        if not _autotrading_warned:
+            logger.error(
+                "AutoTrading DESACTIVE dans MT5 -> analyse suspendue. "
+                "Activez AutoTrading pour reprendre."
+            )
+            _autotrading_warned = True
+        return
+    else:
+        if _autotrading_warned:
+            logger.info(
+                "AutoTrading REACTIVE -> analyse reprise."
+            )
+            _autotrading_warned = False
+
     if not spread_is_valid(symbol):
         return
 
@@ -2130,8 +2237,6 @@ def process_symbol(symbol, risk_manager, signal_state, journal):
     if success:
         last_signal_bars[symbol] = bar_time
 
-        # [V12.2] Consomme les evenements SMC UNIQUEMENT apres succes
-        # pour eviter de re-emettre le meme signal sur la meme structure.
         if setup.smc_events:
             for ev in setup.smc_events:
                 ev_type = ev[0]
@@ -2213,8 +2318,13 @@ def run_ea():
     signal_state = SignalState(SIGNAL_STATE_PATH)
     deal_monitor = DealMonitor(MAGIC, journal, risk_controller)
 
+    # [V12.3] Log les filling modes supportes par chaque symbole
+    for symbol in active_symbols:
+        modes = filling_candidates(symbol)
+        logger.info("Filling supporte %s : %s", symbol, modes)
+
     logger.info("=" * 60)
-    logger.info("VOLATILITY SYNTHETIC EA V12.2 DEMARRE")
+    logger.info("VOLATILITY SYNTHETIC EA V12.3 DEMARRE")
     logger.info("Contexte : D1 / H4 / H1")
     logger.info("Figures chartistes + SMC : M15")
     logger.info("Confirmation : M5")
@@ -2231,11 +2341,12 @@ def run_ea():
                 VOL_TARGETING_CFG.get("enabled", False))
     logger.info("Heartbeat : %.0fs", HEARTBEAT_SECONDS)
     logger.info("Anti-collant : APRES TRADE (V12.2)")
+    logger.info("Filling mode : interroge broker (V12.3)")
     logger.info("=" * 60)
 
     telegram_send(
         (
-            "VOLATILITY SYNTHETIC EA V12.2 DEMARRE\n"
+            "VOLATILITY SYNTHETIC EA V12.3 DEMARRE\n"
             f"Symboles : {', '.join(active_symbols)}\n"
             f"Risque/trade : {RISK_PER_TRADE}%\n"
             f"Risque global : {MAX_TOTAL_RISK}%"
@@ -2305,8 +2416,8 @@ def run_ea():
         logger.info("Arret demande par l'utilisateur.")
 
     finally:
-        logger.info("Arret de l'EA V12.2.")
-        telegram_send("VOLATILITY SYNTHETIC EA V12.2 ARRETE", "lifecycle")
+        logger.info("Arret de l'EA V12.3.")
+        telegram_send("VOLATILITY SYNTHETIC EA V12.3 ARRETE", "lifecycle")
         mt5.shutdown()
 
 
@@ -2320,7 +2431,7 @@ if __name__ == "__main__":
     except Exception as error:
         logger.critical("Demarrage impossible : %s", error)
         logger.critical(traceback.format_exc())
-        telegram_send(f"ERREUR DEMARRAGE EA V12.2 : {error}", "errors")
+        telegram_send(f"ERREUR DEMARRAGE EA V12.3 : {error}", "errors")
         try:
             mt5.shutdown()
         except Exception:
