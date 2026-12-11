@@ -1,0 +1,5 @@
+timestamp,event,symbol,direction,entry,sl,tp,volume,score,reason,risk_money,ticket,pnl
+2026-12-11T02:45:04,OPEN,Volatility 75 (1s) Index,SELL,2503.84000,2561.66000,2388.20000,2.5190,4.00,BOS_BEARISH,145.65,4814644194,
+2026-12-11T11:21:26,PARTIAL,Volatility 75 (1s) Index,,,,,,,,,4814644194,
+2026-12-11T11:21:27,SL_UPDATE,Volatility 75 (1s) Index,,,,,,,,,4814644194,
+2026-12-11T11:21:28,CLOSE,Volatility 75 (1s) Index,,,,,,,,,4814644194,58.37

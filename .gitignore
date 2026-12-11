@@ -13,13 +13,13 @@ config.local.json
 secrets.json
 credentials.json
 
-ea_state_v12.json
+# ea_state_v12.json
 signal_state_v12.json
 risk_state_v12.json
-journal_v12.csv
+# journal_v12.csv
 
 # États de trading
-ea_state*.json
+# ea_state*.json
 state.json
 
 # Logs et fichiers temporaires
